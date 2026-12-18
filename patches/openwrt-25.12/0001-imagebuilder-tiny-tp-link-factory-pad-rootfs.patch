@@ -1,0 +1,14 @@
+--- a/target/linux/ath79/image/tiny-tp-link.mk
++++ b/target/linux/ath79/image/tiny-tp-link.mk
+@@ -10,6 +10,11 @@
+   DEVICE_COMPAT_VERSION := 3.0
+   DEVICE_COMPAT_MESSAGE := Partition layout and blocksize changed. Use sysupgrade -F; image must not exceed 6016 KiB (5.875 MB).
+   IMAGE/sysupgrade.bin := append-kernel | append-rootfs | pad-rootfs | check-size | append-metadata
++  # tplink-safeloader -j places its JFFS2 EOF marker on a 64 KiB boundary, but with
++  # 4 KiB erase blocks mtdsplit starts rootfs_data at the next 4 KiB boundary after
++  # squashfs. Without a marker there, fstools finds blank flash (FS_NONE) and boots
++  # on a tmpfs overlay, so settings are lost. pad-rootfs puts deadc0de at 4 KiB.
++  IMAGE/factory.bin := append-rootfs | pad-rootfs | tplink-safeloader factory
+ endef
+ 
+ define Device/tplink_re355-v1

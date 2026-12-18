@@ -1,0 +1,214 @@
+From b37a0d4074bf69e7e0e2c7069acef62f8fa4c32a Mon Sep 17 00:00:00 2001
+From: DRAFT - set your name <draft@invalid>
+Date: Thu, 17 Dec 2026 19:09:00 -0500
+Subject: [PATCH] commit: refuse changes that do not fit on the root filesystem
+
+apk extracts packages directly into place. When the filesystem holding
+the root runs out of space part way through a commit, some packages are
+left partially extracted and the requested ones are still added to
+world. On small flash devices (e.g. OpenWrt, whose writable overlay is
+often 1-2 MiB of JFFS2) this is easy to hit with a single "apk add", and
+with the overlay completely full even cleaning up becomes hard because
+the installed database has to be rewritten.
+
+Before running the pre-commit hooks, compare the additional installed
+size of the changeset plus the current size of the installed database
+against the space available to unprivileged users (f_bavail) on the
+filesystem holding the root, and fail with ENOSPC without touching
+anything if it does not fit:
+
+  ERROR: Not enough free space: need 12 MiB, only 1400 KiB available.
+  Nothing was changed. Use --no-space-check to try anyway.
+
+Installed sizes are uncompressed, so on compressing filesystems the
+check is conservative; --no-space-check (a commit option, like
+--no-commit-hooks) skips it. Simulated commits are not checked. Only the
+filesystem holding the root is considered, so setups with e.g. a
+separate /usr are only partially covered.
+
+Add a test that installs into a 1 MiB tmpfs inside a user and mount
+namespace; it is skipped when unprivileged namespaces are unavailable.
+---
+ doc/apk.8.scd            |  6 +++++
+ libapk/apk_context.h     |  1 +
+ libapk/commit.c          | 42 +++++++++++++++++++++++++++++++++++
+ src/apk.c                |  4 ++++
+ test/user/space-check.sh | 47 ++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 100 insertions(+)
+ create mode 100755 test/user/space-check.sh
+
+diff --git a/doc/apk.8.scd b/doc/apk.8.scd
+index 28cdc10f..e1057908 100644
+--- a/doc/apk.8.scd
++++ b/doc/apk.8.scd
+@@ -327,6 +327,12 @@ The following options are available for all commands which commit the database.
+ 	If disabled, prevents execution of all scripts. Useful for extracting
+ 	a system image for different architecture on alternative _ROOT_.
+ 
++*--space-check*[=_BOOL_]
++	If disabled, skips the check that the filesystem holding the root has
++	room for the additional installed size of the packages plus a rewrite of
++	the installed database. The check uses uncompressed installed sizes, so
++	on compressing filesystems it can refuse changes that would fit.
++
+ *--simulate*[=_BOOL_], *-s*
+ 	Simulate the requested operation without making any changes. The database
+ 	is opened in read only mode, and auto-updating of indexes is disabled.
+diff --git a/libapk/apk_context.h b/libapk/apk_context.h
+index 94cc64fe..88922cb3 100644
+--- a/libapk/apk_context.h
++++ b/libapk/apk_context.h
+@@ -36,6 +36,7 @@ struct apk_id_cache;
+ #define APK_NO_CHROOT			APK_BIT(11)
+ #define APK_NO_LOGFILE			APK_BIT(12)
+ #define APK_PRESERVE_ENV		APK_BIT(13)
++#define APK_NO_SPACE_CHECK		APK_BIT(14)
+ 
+ #define APK_FORCE_OVERWRITE		APK_BIT(0)
+ #define APK_FORCE_OLD_APK		APK_BIT(1)
+diff --git a/libapk/commit.c b/libapk/commit.c
+index 807eac88..eb1543d2 100644
+--- a/libapk/commit.c
++++ b/libapk/commit.c
+@@ -7,7 +7,11 @@
+  * SPDX-License-Identifier: GPL-2.0-only
+  */
+ 
++#include <errno.h>
++#include <stdio.h>
+ #include <unistd.h>
++#include <sys/stat.h>
++#include <sys/statvfs.h>
+ #include "apk_defines.h"
+ #include "apk_internal.h"
+ #include "apk_io.h"
+@@ -440,6 +444,41 @@ int apk_solver_precache_changeset(struct apk_database *db, struct apk_changeset
+ 	return prog.done.packages;
+ }
+ 
++/* apk extracts packages directly into place, so running out of space half
++ * way leaves packages partially unpacked. Refuse up front when the root
++ * filesystem cannot hold the additional installed size plus a rewrite of
++ * the installed database. Installed sizes are uncompressed, so this errs on
++ * the safe side on compressing filesystems. Only the filesystem holding the
++ * root is checked. */
++static int check_free_space(struct apk_database *db, int64_t size_diff)
++{
++	struct apk_out *out = &db->ctx->out;
++	struct statvfs vfs;
++	struct stat st;
++	char path[PATH_MAX], nbuf[64], abuf[64];
++	uint64_t need, avail;
++
++	if (size_diff <= 0 || (db->ctx->flags & (APK_SIMULATE | APK_NO_SPACE_CHECK)))
++		return 0;
++	if (fstatvfs(db->root_fd, &vfs) != 0 || !vfs.f_frsize)
++		return 0;
++
++	need = size_diff;
++	snprintf(path, sizeof path, "%s/installed", apk_db_layer_name(APK_DB_LAYER_ROOT));
++	if (fstatat(db->root_fd, path, &st, 0) == 0)
++		need += st.st_size;
++	avail = (uint64_t) vfs.f_bavail * vfs.f_frsize;
++	if (avail >= need)
++		return 0;
++
++	apk_blob_t nh = apk_fmt_human_size(nbuf, sizeof nbuf, need, 1);
++	apk_blob_t ah = apk_fmt_human_size(abuf, sizeof abuf, avail, 1);
++	apk_err(out, "Not enough free space: need " BLOB_FMT ", only " BLOB_FMT
++		" available. Nothing was changed. Use --no-space-check to try anyway.",
++		BLOB_PRINTF(nh), BLOB_PRINTF(ah));
++	return -ENOSPC;
++}
++
+ int apk_solver_commit_changeset(struct apk_database *db,
+ 				struct apk_changeset *changeset,
+ 				struct apk_dependency_array *world)
+@@ -537,6 +576,9 @@ int apk_solver_commit_changeset(struct apk_database *db,
+ 		goto done;
+ 	}
+ 
++	r = check_free_space(db, size_diff);
++	if (r < 0) return r;
++
+ 	if (run_commit_hooks(db, PRE_COMMIT_HOOK) == -APKE_COMMIT_HOOK)
+ 		return -APKE_COMMIT_HOOK;
+ 
+diff --git a/src/apk.c b/src/apk.c
+index 62f440f7..26983c0d 100644
+--- a/src/apk.c
++++ b/src/apk.c
+@@ -251,6 +251,7 @@ static int optgroup_global_parse(struct apk_ctx *ac, int opt, const char *optarg
+ 	OPT(OPT_COMMIT_initramfs_diskless_boot,	"initramfs-diskless-boot") \
+ 	OPT(OPT_COMMIT_overlay_from_stdin,	"overlay-from-stdin") \
+ 	OPT(OPT_COMMIT_scripts,			APK_OPT_BOOL "scripts") \
++	OPT(OPT_COMMIT_space_check,		APK_OPT_BOOL "space-check") \
+ 	OPT(OPT_COMMIT_simulate,		APK_OPT_BOOL APK_OPT_SH("s") "simulate")
+ 
+ APK_OPTIONS(optgroup_commit_desc, COMMIT_OPTIONS);
+@@ -276,6 +277,9 @@ static int optgroup_commit_parse(struct apk_ctx *ac, int opt, const char *optarg
+ 	case OPT_COMMIT_scripts:
+ 		apk_opt_set_flag_invert(optarg, APK_NO_SCRIPTS, &ac->flags);
+ 		break;
++	case OPT_COMMIT_space_check:
++		apk_opt_set_flag_invert(optarg, APK_NO_SPACE_CHECK, &ac->flags);
++		break;
+ 	case OPT_COMMIT_simulate:
+ 		apk_opt_set_flag(optarg, APK_SIMULATE, &ac->flags);
+ 		break;
+diff --git a/test/user/space-check.sh b/test/user/space-check.sh
+new file mode 100755
+index 00000000..ea0be2eb
+--- /dev/null
++++ b/test/user/space-check.sh
+@@ -0,0 +1,47 @@
++#!/bin/sh
++
++# A commit that does not fit on the root filesystem must be refused before
++# anything is extracted. Needs a small filesystem to install into, so run in
++# a user + mount namespace with a tmpfs root.
++
++TESTDIR=$(realpath "${TESTDIR:-"$(dirname "$0")"/..}")
++. "$TESTDIR"/testlib.sh
++
++if [ -z "$APK_SPACE_CHECK_NS" ]; then
++	require_programs unshare
++	unshare --user --map-root-user --mount true 2>/dev/null || skip_test
++	APK_SPACE_CHECK_NS=1 exec unshare --user --map-root-user --mount "$0" "$@"
++fi
++
++setup_tmp
++mkdir root
++mount -t tmpfs -o size=1m tmpfs root || skip_test
++# shellcheck disable=SC2064 # expand TMPDIR here
++trap "umount '$TMPDIR/root'; rm -rf -- '$TMPDIR'" EXIT
++mkdir -p root/etc/apk root/lib/apk/db root/tmp root/var/log
++touch root/etc/apk/world root/lib/apk/db/installed
++ln -sf /dev/null root/var/log/apk.log
++APK="$APK --root $PWD/root --allow-untrusted --no-interactive --force-no-chroot --root-tmpfs=no"
++
++mkdir big small
++head -c 2097152 /dev/zero > big/blob
++echo small > small/file
++$APK mkpkg -I name:big -I version:1.0 -F big -o big-1.0.apk || assert "mkpkg big"
++$APK mkpkg -I name:small -I version:1.0 -F small -o small-1.0.apk || assert "mkpkg small"
++
++$APK add big-1.0.apk > out.log 2>&1 && assert "oversized install was not refused"
++grep -q "Not enough free space" out.log || assert "missing free space error"
++[ -e root/blob ] && assert "files extracted despite refusal"
++grep -q big root/etc/apk/world && assert "world changed despite refusal"
++
++$APK add small-1.0.apk || assert "small install failed"
++[ -e root/file ] || assert "small package not installed"
++
++$APK add --simulate big-1.0.apk > /dev/null 2>&1 || assert "simulate should not check space"
++
++# Without the check apk tries anyway and runs out of space while extracting
++$APK add --no-space-check big-1.0.apk > out.log 2>&1 && assert "2 MiB fit on a 1 MiB filesystem?"
++grep -q "Not enough free space" out.log && assert "--no-space-check did not skip the check"
++grep -q "No space left on device" out.log || assert "expected ENOSPC during extraction"
++
++exit 0
+-- 
+2.47.3
+

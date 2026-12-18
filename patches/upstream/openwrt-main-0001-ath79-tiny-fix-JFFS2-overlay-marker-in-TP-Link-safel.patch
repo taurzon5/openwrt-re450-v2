@@ -1,0 +1,127 @@
+From 9f4c08c627b303639af812edd907f5c05e1acbd7 Mon Sep 17 00:00:00 2001
+From: DRAFT - set your name <draft@invalid>
+Date: Thu, 17 Dec 2026 18:57:04 -0500
+Subject: [PATCH] ath79: tiny: fix JFFS2 overlay marker in TP-Link safeloader
+ images
+
+ath79/tiny uses 4 KiB SPI-NOR erase blocks, so mtdsplit starts the
+rootfs_data partition on the first 4 KiB boundary after squashfs. The
+tplink-safeloader factory and sysupgrade images instead get their JFFS2
+EOF marker (deadc0de) from "tplink-safeloader -j", which always places it
+on a 64 KiB boundary. Unless squashfs happens to end in the last 4 KiB of
+a 64 KiB block, rootfs_data then starts on erased flash, fstools finds no
+marker (FS_NONE) and mounts a tmpfs overlay:
+
+  mount_root: no usable overlay filesystem found, using tmpfs overlay
+
+Settings are lost on every reboot, and once the late jffs2 switch runs
+it copies the freshly generated defaults over whatever had been saved.
+
+The RE355 v1/RE450 v1/v2 sysupgrade image was already fixed by building
+it as plain kernel + rootfs + pad-rootfs, but their factory image, and
+both images of the TL-WA850RE v2, TL-WPA8630P v2 and TL-WR902AC v1,
+still use the 64 KiB marker. Add Device/tplink-safeloader-4k, which:
+
+- builds sysupgrade.bin as "append-kernel | append-rootfs | pad-rootfs"
+  (rootfs directly follows the kernel there, so the padding has to be
+  computed over the whole image). For these boards safeloader's
+  sysupgrade output only covers os-image..file-system and tiny's
+  platform.sh writes it raw, so the layout is unchanged apart from the
+  marker.
+- runs pad-rootfs before tplink-safeloader for factory.bin. file-system
+  starts 64 KiB aligned there, so a BLOCKSIZE (4 KiB) aligned marker
+  right after squashfs lands exactly where rootfs_data starts.
+
+and use it for all tiny safeloader boards.
+
+Tested by building with the current snapshot ImageBuilder and laying
+each image out as the firmware MTD the way mtdsplit_tplink +
+squashfs-split do, then reading the first word of rootfs_data:
+
+  before: tl-wr902ac-v1 factory + sysupgrade: 0xffffffff (tmpfs overlay)
+  after:  tl-wr902ac-v1 factory + sysupgrade, re355-v1, re450-v1,
+          re450-v2 sysupgrade: 0xdeadc0de
+
+For tl-wr902ac-v1 the kernel and squashfs bytes are identical before and
+after, and the factory partition table is unchanged. On a RE450 v2
+running 25.12.6 with the same change, a factory/forced flash logged
+"jffs2_scan_eraseblock(): End of filesystem marker found at 0x0" on
+first boot and "mount_root: switching to jffs2 overlay" on every boot
+after, and settings survived reboots and a keep-settings sysupgrade.
+TL-WA850RE v2 and TL-WPA8630P v2 are DEFAULT := n and were not built.
+
+Note: with the 6.18 kernel the RE355/RE450 factory images are not
+produced with default packages because the rootfs no longer fits the
+stock file-system partition; that is a separate size issue.
+
+Fixes: 05d35403b211 ("ath79-tiny: enable 4k sectors")
+Link: https://forum.openwrt.org/t/tp-link-re355-v1-and-re450-v1-v2-moved-to-tiny-builds/241895
+---
+ target/linux/ath79/image/tiny-tp-link.mk | 24 +++++++++++++++++++-----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/target/linux/ath79/image/tiny-tp-link.mk b/target/linux/ath79/image/tiny-tp-link.mk
+index a13d55dab2..b2705cb7b8 100644
+--- a/target/linux/ath79/image/tiny-tp-link.mk
++++ b/target/linux/ath79/image/tiny-tp-link.mk
+@@ -1,14 +1,28 @@
+ include ./common-tp-link.mk
+ 
+-define Device/tplink_rex5x
++# tplink-safeloader -j puts the JFFS2 EOF marker (deadc0de) on a 64 KiB
++# boundary. With the 4 KiB erase blocks of this subtarget, mtdsplit starts
++# rootfs_data on the first 4 KiB boundary after squashfs, which is then
++# usually erased flash: fstools sees no marker and falls back to a tmpfs
++# overlay, so settings are lost on every reboot. Let pad-rootfs place the
++# marker on a BLOCKSIZE boundary instead: before safeloader for the factory
++# image, where file-system starts 64 KiB aligned, and over kernel + rootfs
++# for sysupgrade, where rootfs directly follows the kernel.
++define Device/tplink-safeloader-4k
+   $(Device/tplink-safeloader)
++  IMAGE/sysupgrade.bin := append-kernel | append-rootfs | pad-rootfs | \
++	check-size | append-metadata
++  IMAGE/factory.bin := append-rootfs | pad-rootfs | tplink-safeloader factory
++endef
++
++define Device/tplink_rex5x
++  $(Device/tplink-safeloader-4k)
+   SOC := qca9558
+   IMAGE_SIZE := 7680k
+   KERNEL_SIZE := 6016k
+   DEVICE_PACKAGES := kmod-ath10k-ct-smallbuffers ath10k-firmware-qca988x-ct
+   DEVICE_COMPAT_VERSION := 3.0
+   DEVICE_COMPAT_MESSAGE := Partition layout and blocksize changed. Use sysupgrade -F; image must not exceed 6016 KiB (5.875 MB).
+-  IMAGE/sysupgrade.bin := append-kernel | append-rootfs | pad-rootfs | check-size | append-metadata
+ endef
+ 
+ define Device/tplink_re355-v1
+@@ -187,7 +201,7 @@ endef
+ TARGET_DEVICES += tplink_tl-wa850re-v1
+ 
+ define Device/tplink_tl-wa850re-v2
+-  $(Device/tplink-safeloader)
++  $(Device/tplink-safeloader-4k)
+   SOC := qca9533
+   IMAGE_SIZE := 3648k
+   DEVICE_MODEL := TL-WA850RE
+@@ -263,7 +277,7 @@ endef
+ TARGET_DEVICES += tplink_tl-wa901nd-v5
+ 
+ define Device/tplink_tl-wpa8630p-v2
+-  $(Device/tplink-safeloader)
++  $(Device/tplink-safeloader-4k)
+   SOC := qca9563
+   DEVICE_MODEL := TL-WPA8630P
+   IMAGE_SIZE := 6016k
+@@ -479,7 +493,7 @@ endef
+ TARGET_DEVICES += tplink_tl-wr841-v12
+ 
+ define Device/tplink_tl-wr902ac-v1
+-  $(Device/tplink-safeloader)
++  $(Device/tplink-safeloader-4k)
+   SOC := qca9531
+   DEVICE_MODEL := TL-WR902AC
+   DEVICE_VARIANT := v1
+-- 
+2.47.3
+

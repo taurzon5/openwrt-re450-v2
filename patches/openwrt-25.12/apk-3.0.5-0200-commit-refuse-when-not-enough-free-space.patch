@@ -1,0 +1,55 @@
+From: RE450 local build
+Subject: [PATCH] commit: refuse changes that do not fit on the root filesystem
+
+apk extracts packages straight into place. When the root filesystem (on
+OpenWrt the JFFS2 overlay) runs out of space half way, packages are left
+partly unpacked and still recorded in world. opkg refused such installs up
+front; restore that behaviour.
+---
+--- a/src/commit.c	2026-12-17 18:17:04.390119442 -0500
++++ b/src/commit.c	2026-12-17 18:17:04.397789667 -0500
+@@ -7,7 +7,10 @@
+  * SPDX-License-Identifier: GPL-2.0-only
+  */
+ 
++#include <stdlib.h>
+ #include <unistd.h>
++#include <sys/stat.h>
++#include <sys/statvfs.h>
+ #include "apk_defines.h"
+ #include "apk_database.h"
+ #include "apk_package.h"
+@@ -473,6 +476,33 @@
+ 		if (r > 0) apk_msg(out, "Proceeding with upgrade...");
+ 	}
+ 
++	/* Refuse to start a commit that cannot fit on the root filesystem.
++	 * apk extracts straight into place, so running out of space half way
++	 * leaves packages partly unpacked, and a completely full overlay may not
++	 * even have room to rewrite the installed database. Keep that much (plus
++	 * 64 KiB) in reserve. Installed sizes are uncompressed, so this errs on
++	 * the safe side on compressing filesystems such as JFFS2, the same as
++	 * opkg's old check. Set APK_NO_SPACE_CHECK=1 to skip it. */
++	if (size_diff > 0 && !(db->ctx->flags & APK_SIMULATE) && !getenv("APK_NO_SPACE_CHECK")) {
++		struct statvfs vfs;
++		struct stat dbst;
++		uint64_t need = size_diff + 64 * 1024;
++
++		if (fstatat(db->root_fd, "lib/apk/db/installed", &dbst, 0) == 0)
++			need += dbst.st_size;
++		if (fstatvfs(db->root_fd, &vfs) == 0 && vfs.f_frsize &&
++		    (uint64_t) vfs.f_bavail * vfs.f_frsize < need) {
++			char nbuf[64], abuf[64];
++			apk_blob_t nh = apk_fmt_human_size(nbuf, sizeof nbuf, need, 1);
++			apk_blob_t ah = apk_fmt_human_size(abuf, sizeof abuf, (uint64_t) vfs.f_bavail * vfs.f_frsize, 1);
++			apk_err(out, "Not enough free space: need " BLOB_FMT " (installed size plus database reserve), "
++				"only " BLOB_FMT " available. Nothing was changed. "
++				"Set APK_NO_SPACE_CHECK=1 to try anyway.",
++				BLOB_PRINTF(nh), BLOB_PRINTF(ah));
++			return -1;
++		}
++	}
++
+ 	if (run_commit_hooks(db, PRE_COMMIT_HOOK) == -2)
+ 		return -1;
+ 
